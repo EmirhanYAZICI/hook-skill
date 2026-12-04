@@ -197,3 +197,77 @@ def segment_by_silence(
     return utterances
 
 
+def tight_trim_in_silence(
+    samples: np.ndarray,
+    start_s: float,
+    end_s: float,
+    sample_rate: int = SR_ANALYSIS,
+    silence_db: float = -45.0,
+    pad_s: float = 0.04,
+    fps: int = 30,
+) -> Tuple[float, float]:
+    """Tighten outer silence inside [start_s, end_s] down to pad_s and snap to fps grid."""
+    i0 = max(0, int(start_s * sample_rate))
+    i1 = min(len(samples), int(end_s * sample_rate))
+    if i1 <= i0:
+        return round(start_s, 3), round(end_s, 3)
+
+    win = max(1, int(0.01 * sample_rate))
+    thresh = 10.0 ** (silence_db / 20.0)
+    speech_first = i0
+    for idx in range(i0, i1 - win, win):
+        rms = float(np.sqrt(np.mean(samples[idx : idx + win] ** 2) + 1e-12))
+        if rms >= thresh:
+            speech_first = idx
+            break
+    speech_last = i1
+    for idx in range(i1 - win, i0, -win):
+        rms = float(np.sqrt(np.mean(samples[idx : idx + win] ** 2) + 1e-12))
+        if rms >= thresh:
+            speech_last = idx + win
+            break
+
+    tight_a = max(start_s, (speech_first / float(sample_rate)) - pad_s)
+    tight_b = min(end_s, (speech_last / float(sample_rate)) + pad_s)
+    if tight_b - tight_a < 0.3:
+        return round(start_s, 3), round(end_s, 3)
+
+    # Snap duration cleanly to integer frame boundary
+    dur_frames = max(1, round((tight_b - tight_a) * fps))
+    tight_b = tight_a + (dur_frames / float(fps))
+    return round(tight_a, 3), round(tight_b, 3)
+
+
+def compute_visual_motion_timeline(
+    video_path: Path,
+    sample_fps: float = 4.0,
+) -> List[Tuple[float, float]]:
+    """Measure frame-to-frame normalized visual motion energy (0..1) via downscaled grayscale pipe."""
+    w, h = 96, 170
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(video_path),
+            "-an",
+            "-vf",
+            f"fps={sample_fps},scale={w}:{h},format=gray",
+            "-f",
+            "rawvideo",
+            "-",
+        ],
+        capture_output=True,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    frame_bytes = w * h
+    n_frames = len(proc.stdout) // frame_bytes
+    if n_frames < 2:
+        return []
+    arr = np.frombuffer(proc.stdout[: n_frames * frame_bytes], dtype=np.uint8).reshape((n_frames, frame_bytes)).astype(np.float32)
+    diffs = np.mean(np.abs(arr[1:] - arr[:-1]), axis=1) / 255.0
+    return [((idx + 0.5) / sample_fps, float(val)) for idx, val in enumerate(diffs)]
+
+
