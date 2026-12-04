@@ -1,0 +1,6 @@
+node_modules/
+out/
+audio_work/
+__pycache__/
+*.pyc
+.DS_Store
