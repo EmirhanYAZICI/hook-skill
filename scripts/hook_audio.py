@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Shared audio, acoustic boundary, SFX synthesis, and loudness helpers for hook-skil."""
+"""Shared audio, acoustic boundary, SFX synthesis, and loudness helpers for hook-skill."""
 import json
 import math
 import re
@@ -88,6 +88,157 @@ def load_pcm_mono(path: Path, sample_rate: int = SR_ANALYSIS) -> np.ndarray:
     if not proc.stdout:
         return np.zeros(0, dtype=np.float32)
     return np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def load_voice_band_pcm(path: Path, sample_rate: int = SR_ANALYSIS) -> np.ndarray:
+    """Decode audio filtered to 280-3400 Hz speech band so background music/bass drops out."""
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(path),
+            "-vn",
+            "-af",
+            "highpass=f=280,lowpass=f=3400",
+            "-f",
+            "s16le",
+            "-ac",
+            "1",
+            "-ar",
+            str(sample_rate),
+            "-",
+        ],
+        capture_output=True,
+        check=True,
+    )
+    if not proc.stdout:
+        return np.zeros(0, dtype=np.float32)
+    return np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def _local_rms_valley(
+    samples: np.ndarray,
+    center_t: float,
+    sample_rate: int = SR_ANALYSIS,
+    search_radius: float = 0.14,
+) -> float:
+    """Find the timestamp of minimum 20ms RMS energy within +/- search_radius around center_t."""
+    win = max(1, int(0.02 * sample_rate))
+    i0 = max(0, int((center_t - search_radius) * sample_rate))
+    i1 = min(len(samples) - win, int((center_t + search_radius) * sample_rate))
+    if i1 <= i0:
+        return round(center_t, 3)
+    best_t = center_t
+    best_e = float("inf")
+    step = max(1, win // 2)
+    for idx in range(i0, i1, step):
+        seg = samples[idx : idx + win]
+        e = float(np.mean(seg * seg))
+        if e < best_e:
+            best_e = e
+            best_t = (idx + win * 0.5) / float(sample_rate)
+    return round(best_t, 3)
+
+
+def segment_mixed_audio(
+    path: Path,
+    words: Optional[List[Dict[str, Any]]] = None,
+    silence_db: float = -45.0,
+    min_silence_ms: float = 60.0,
+    sample_rate: int = SR_ANALYSIS,
+) -> Tuple[np.ndarray, List[Dict[str, float]], float]:
+    """Segment both dry voiceovers and music-mixed videos into clean speech utterances.
+
+    Returns (analysis_samples, utterances, active_silence_db).
+    """
+    raw_samples = load_pcm_mono(path, sample_rate=sample_rate)
+    utts = segment_by_silence(raw_samples, sample_rate=sample_rate, silence_db=silence_db, min_silence_ms=min_silence_ms)
+    if len(utts) >= 4:
+        return raw_samples, utts, silence_db
+
+    # Mixed audio fallback: isolate 280-3400Hz speech band and adapt threshold to music floor
+    vb_samples = load_voice_band_pcm(path, sample_rate=sample_rate)
+    frames = compute_rms_db_frames(vb_samples, sample_rate=sample_rate, win_ms=20.0)
+    dbs = [db for _, db in frames] or [silence_db]
+    p15 = float(np.percentile(dbs, 15))
+    adaptive_db = round(min(-28.0, max(silence_db, p15 + 3.5)), 2)
+    utts = segment_by_silence(vb_samples, sample_rate=sample_rate, silence_db=adaptive_db, min_silence_ms=max(140.0, min_silence_ms))
+
+    # Build clean sentence/clause utterances from Whisper boundaries snapped to voice-band RMS valleys
+    if words:
+        total_dur = len(vb_samples) / float(sample_rate)
+        clause_spans: List[Tuple[float, float, float, float]] = []
+        buf: List[Dict[str, Any]] = []
+        for i, w in enumerate(words):
+            buf.append(w)
+            w_txt = str(w.get("word", "")).strip()
+            end_t = float(w["end"])
+            next_s = float(words[i + 1]["start"]) if i + 1 < len(words) else total_dur
+            gap = next_s - end_t
+            is_sent_end = w_txt.endswith((".", "!", "?"))
+            is_clause_pause = (w_txt.endswith(",") and gap >= 0.08) or (gap >= 0.14)
+            buf_dur = end_t - float(buf[0]["start"])
+            if is_sent_end or (is_clause_pause and buf_dur >= 1.8) or i == len(words) - 1:
+                raw_s = float(buf[0]["start"])
+                raw_e = end_t
+                prev_e = float(words[i - len(buf)]["end"]) if (i - len(buf)) >= 0 else 0.0
+                g_in = max(0.0, raw_s - prev_e)
+                g_out = max(0.0, gap)
+                cut_s = _local_rms_valley(vb_samples, max(0.0, raw_s - min(0.18, g_in * 0.5)), sample_rate=sample_rate) if raw_s > 0.08 else 0.0
+                cut_e = _local_rms_valley(vb_samples, min(total_dur, raw_e + min(0.18, g_out * 0.5)), sample_rate=sample_rate)
+                if cut_e - cut_s >= 1.7:
+                    clause_spans.append((cut_s, cut_e, g_in, g_out))
+                buf = []
+
+        # Also extract sliding sub-clauses inside long sentences when comma/gerund breaks exist
+        sub_clauses: List[Tuple[float, float, float, float]] = []
+        for i, w in enumerate(words):
+            w_txt = str(w.get("word", "")).strip()
+            prev_e = float(words[i - 1]["end"]) if i > 0 else 0.0
+            starts_clause = (i == 0) or words[i - 1]["word"].strip().endswith((".", "!", "?", ",")) or words[i - 1]["word"].strip().lower().endswith(("ken", "sa", "se")) or (float(w["start"]) - prev_e >= 0.14)
+            if not starts_clause:
+                continue
+            for j in range(i + 2, len(words)):
+                wj_txt = str(words[j].get("word", "")).strip()
+                span_dur = float(words[j]["end"]) - float(w["start"])
+                if span_dur > 3.85:
+                    break
+                if span_dur >= 1.95 and wj_txt.endswith((".", "!", "?")):
+                    next_s = float(words[j + 1]["start"]) if j + 1 < len(words) else total_dur
+                    g_in = max(0.0, float(w["start"]) - prev_e)
+                    g_out = max(0.0, next_s - float(words[j]["end"]))
+                    cut_s = _local_rms_valley(vb_samples, (prev_e + float(w["start"])) * 0.5, sample_rate=sample_rate, search_radius=0.24)
+                    cut_e = _local_rms_valley(vb_samples, (float(words[j]["end"]) + min(total_dur, next_s)) * 0.5 if next_s > float(words[j]["end"]) else float(words[j]["end"]) + 0.08, sample_rate=sample_rate, search_radius=0.22)
+                    sub_clauses.append((cut_s, cut_e, g_in, g_out))
+
+        merged_utts: List[Dict[str, float]] = []
+        seen = set()
+        for a, b, gi, go in clause_spans + sub_clauses:
+            key = (round(a, 2), round(b, 2))
+            if key in seen or b <= a:
+                continue
+            seen.add(key)
+            i0, i1 = max(0, int(a * sample_rate)), min(len(vb_samples), int(b * sample_rate))
+            sub = vb_samples[i0:i1]
+            if len(sub) == 0:
+                continue
+            rms_db = 20.0 * math.log10(float(np.sqrt(np.mean(sub * sub) + 1e-12)) + 1e-9)
+            peak_db = 20.0 * math.log10(float(np.max(np.abs(sub)) + 1e-12))
+            merged_utts.append({
+                "start": round(a, 3),
+                "end": round(b, 3),
+                "dur": round(b - a, 3),
+                "rms_db": round(rms_db, 2),
+                "peak_db": round(peak_db, 2),
+                "gap_in": round(gi, 3),
+                "gap_out": round(go, 3),
+            })
+        if merged_utts:
+            utts = merged_utts
+
+    return vb_samples, utts, adaptive_db
 
 
 def compute_rms_db_frames(
