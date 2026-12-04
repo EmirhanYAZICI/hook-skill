@@ -28,9 +28,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from hook_audio import (  # noqa: E402
     compute_visual_motion_timeline,
-    load_pcm_mono,
     probe_media,
-    segment_by_silence,
+    segment_mixed_audio,
     tight_trim_in_silence,
 )
 
@@ -74,7 +73,9 @@ HIGH_IMPACT_ROOTS = (
     "ilk", "tek", "en ", "fark", "bedava", "milyon", "milyar", "trilyon", "kat ",
     # Technical / Domain specifics
     "radar", "füze", "fuze", "gökdoğan", "gokdogan", "isabet", "süpersonik", "supersonik", "güçlü", "guclu",
-    "yapay", "zeka", "algoritma", "maliyet", "hız", "hiz",
+    "yapay", "zeka", "algoritma", "maliyet", "hız", "hiz", "zırh", "zirh", "titanyum", "titanium",
+    "çelik", "celik", "mazot", "mermi", "mühimmat", "muhimmat", "taşır", "tasir", "korur", "aşar", "asar",
+    "uçamaz", "ucamaz", "ton ", "tonu", "tondan",
     # English universal impact
     "record", "secret", "banned", "impossible", "destroyed", "strike", "hit", "crash",
     "million", "billion", "zero", "fastest", "mistake", "truth", "proof", "warning",
@@ -83,6 +84,7 @@ HIGH_IMPACT_ROOTS = (
 STOP_PROPER_NOUNS = {
     "Ve", "Ama", "Fakat", "Ancak", "Peki", "Yani", "Biri", "Diğeri", "İkisi", "Bu", "Şu", "O",
     "Bugün", "Yarın", "Önce", "Sonra", "Neredeyse", "Yaklaşık", "Sence", "Sizce", "Hadi", "Asıl",
+    "Burnundaki", "Gövdedeki", "Kanadındaki", "Altındaki", "Üstündeki",
     "The", "This", "That", "And", "But", "So", "Why", "How", "What", "When", "Here",
 }
 
@@ -133,7 +135,8 @@ def auto_transcribe_if_missing(audio_path: Path, out_json: Path, language: str =
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         return out_json
     except ImportError:
-        venv_py = Path(os.path.expanduser("~")) / "Projects" / "OpenMontage" / ".venv" / "Scripts" / "python.exe"
+        base_venv = Path(os.path.expanduser("~")) / "Projects" / "OpenMontage" / ".venv"
+        venv_py = base_venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         if venv_py.exists() and Path(sys.executable).resolve() != venv_py.resolve():
             subprocess.run(
                 [str(venv_py), str(Path(__file__).resolve()), "--_transcribe-only", str(audio_path), str(out_json), language],
@@ -300,9 +303,9 @@ def score_candidate_smart(
     # 4. Completeness & acoustic boundary cleanliness
     completeness_score = 0.0
     if text.strip().endswith((".", "!", "?")):
-        completeness_score += 10.0
+        completeness_score += 14.0
     else:
-        completeness_score -= 16.0
+        completeness_score -= 36.0
         reasons.append("incomplete_ending")
     if gap_in >= 0.08:
         completeness_score += 7.0
@@ -313,12 +316,14 @@ def score_candidate_smart(
         completeness_score -= 9.0
         reasons.append(f"needs_subject_anchor('{first}')")
 
-    # 5. Narrative position (penalize very start <8s; reward climax/reveal zone 35%-98%)
+    # 5. Narrative position (reject existing 00:00 opening <4.5s; reward climax/reveal zone 35%-96%)
     position_score = 0.0
-    if total_dur > 20.0:
+    if total_dur > 15.0:
+        if start_s < 4.5:
+            return -55.0, {}, ["rejected: already_opening_line"]
         pos_ratio = start_s / total_dur
-        if start_s < 8.0:
-            position_score -= 28.0
+        if start_s < 8.5:
+            position_score -= 22.0
             reasons.append("too_early_intro")
         elif 0.35 <= pos_ratio <= 0.96:
             position_score += 10.0
@@ -356,6 +361,7 @@ def rank_hook_candidates(
     min_dur: float = 1.9,
     max_dur: float = 3.7,
     fps: int = 30,
+    silence_db: float = -45.0,
     allow_merge: bool = True,
 ) -> List[Dict[str, Any]]:
     """Build single and adjacent-pair candidates and rank them using multi-signal retention intelligence."""
@@ -442,7 +448,7 @@ def rank_hook_candidates(
 
         needs_anchor, subject_ctx, suggested_headline = extract_context_subject(words, seg_words, sp["start"])
         if samples is not None:
-            tight_a, tight_b = tight_trim_in_silence(samples, sp["start"], sp["end"], fps=fps)
+            tight_a, tight_b = tight_trim_in_silence(samples, sp["start"], sp["end"], silence_db=silence_db, fps=fps)
         else:
             tight_a, tight_b = sp["start"], sp["end"]
 
@@ -503,15 +509,20 @@ def main() -> None:
         print(f"No --transcript supplied; running local Whisper -> {transcript_path}")
         auto_transcribe_if_missing(audio_path, transcript_path, language=args.language)
 
-    samples = load_pcm_mono(audio_path)
-    total_dur = len(samples) / 16000.0
-    utterances = segment_by_silence(samples, silence_db=args.silence_db, min_silence_ms=60.0)
     words = load_words(transcript_path)
     if args.fixes:
         from apply_hook_remotion import apply_word_fixes  # noqa: E402
         fixes_map = json.loads(Path(args.fixes).read_text(encoding="utf-8"))
         fixed = apply_word_fixes([{"w": w["word"], "s": w["start"], "e": w["end"]} for w in words], fixes_map)
         words = [{"word": w["w"], "start": w["s"], "end": w["e"]} for w in fixed]
+
+    samples, utterances, active_db = segment_mixed_audio(
+        audio_path,
+        words=words,
+        silence_db=args.silence_db,
+        min_silence_ms=60.0,
+    )
+    total_dur = len(samples) / 16000.0
 
     video_for_motion: Optional[Path] = None
     if args.video:
@@ -532,6 +543,7 @@ def main() -> None:
         min_dur=args.min_dur,
         max_dur=args.max_dur,
         fps=args.fps,
+        silence_db=active_db,
     )
 
     print(f"Analyzed {total_dur:.2f}s ({len(utterances)} acoustic segments) -> {len(candidates)} smart hook candidates\n")

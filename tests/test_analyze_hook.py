@@ -16,6 +16,7 @@ from hook_audio import (  # noqa: E402
     compute_visual_motion_timeline,
     run_cmd,
     segment_by_silence,
+    segment_mixed_audio,
     tight_trim_in_silence,
 )
 
@@ -96,6 +97,32 @@ class TestAnalyzeHook(unittest.TestCase):
             moving_m = [v for t, v in tl if t > 2.2]
             self.assertTrue(len(static_m) > 0 and len(moving_m) > 0)
             self.assertLess(max(static_m), min(moving_m))
+
+    def test_mixed_audio_adaptive_segmentation_splits_with_music_bed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mix_wav = Path(tmp) / "mixed.wav"
+            # Continuous -34dB mid-band music bed (440Hz) + two 850Hz voice bursts (0.3-2.5s and 3.0-5.4s)
+            run_cmd([
+                "ffmpeg", "-v", "error", "-y",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6.0",
+                "-f", "lavfi", "-i", "sine=frequency=850:sample_rate=48000:duration=2.2",
+                "-f", "lavfi", "-i", "sine=frequency=950:sample_rate=48000:duration=2.4",
+                "-filter_complex",
+                "[0:a]volume=-15dB[bg];"
+                "[1:a]volume=+2dB,adelay=300|300[v1];"
+                "[2:a]volume=+2dB,adelay=3000|3000[v2];"
+                "[bg][v1][v2]amix=inputs=3:normalize=0,atrim=0:6.0[out]",
+                "-map", "[out]", "-c:a", "pcm_s16le", str(mix_wav),
+            ])
+            words = [
+                {"word": "İlk", "start": 0.35, "end": 0.9},
+                {"word": "cümle.", "start": 1.0, "end": 2.4},
+                {"word": "İkinci", "start": 3.05, "end": 3.9},
+                {"word": "rekor.", "start": 4.0, "end": 5.3},
+            ]
+            _, utts, active_db = segment_mixed_audio(mix_wav, words=words, silence_db=-45.0)
+            self.assertGreaterEqual(len(utts), 2)
+            self.assertGreater(active_db, -45.0)
 
 
 if __name__ == "__main__":
