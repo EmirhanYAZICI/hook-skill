@@ -30,3 +30,70 @@ Var olan veya yeni üretilen dikey videoların (`1080x1920`) en heyecan verici, 
 6. **Otomatik Ölçümlü Doğrulama:** "Kulakla dinledim" veya tahmini kontrol yoktur. Teslimden önce `scripts/verify_hook.py` çalıştırılır; kritik kareler görsel olarak okunur.
 
 ---
+
+## Adım Adım İş Akışı
+
+### 1. Akıllı Çok Sinyalli Hook Adaylarını Bul (`analyze_hook.py`)
+```bash
+python scripts/analyze_hook.py --audio ses.mp3 [--transcript transcript.json] [--video final.mp4] [--fixes fixes.json] --min-dur 2.0 --max-dur 3.6 --out hook_candidates.json
+```
+- `<-45 dB` gerçek sessizlik aralıklarını ve 30 fps'e kilitli `tight_start`/`tight_end` kesim noktalarını çıkarır (`--transcript` verilmezse yerel Whisper ile otomatik üretir).
+- Konuşmacı bazlı akustik enerji/duraklama sıçramasını (`prosody z-score`), merak/zıtlık/sayısal şok yoğunluğunu (`curiosity`), görsel hareket enerjisini (`--video`) birleştirerek puanlar.
+- Bağımlı bağlaçları ve intro dolgu cümlelerini eler; öznesiz başlayan doruk cümleleri için cümle başından özneyi (`anchor`) çözüp `suggested_headline` üretir.
+
+### 2A. Kaynak Proje Modu (Remotion `build_project` varsa)
+```bash
+python scripts/apply_hook_remotion.py \
+  --project build_project \
+  --transcript transcript.json \
+  --fixes fixes.json \
+  --hook-start 73.98 \
+  --hook-end 77.38 \
+  --bridge-sec 0.45 \
+  --shift-scenes
+```
+Ardından:
+1. `build_project/src/Main.tsx` içinde Studio ön izlemesi için `<Audio src={staticFile('voice_hooked.wav')} />` güncellemesi yapılır.
+2. `build_project/src/scenes/Scenes.tsx` başına Hook sahnesi + `0.40s` Rewind Bridge sahnesi eklenir (ilk ana sahnenin `inType`'ı `"none"` yerine `"whipRight"`/`"dissolve"` yapılır).
+3. `build_project/src/components/Chrome.tsx` içinde `t < hookDur` iken `ÖN İZLEME` rozeti ve doruk saati, `hookDur <= t < shiftSec` iken geri sarma sayacı, `t >= shiftSec` iken `t - shiftSec` ile `00:00.00` sıfırlaması etkinleştirilir.
+4. Kontrol et, render al ve ses miksajını çalıştır:
+```bash
+cd build_project
+python <ucak-skill>/scripts/check_overruns.py src/scenes/Scenes.tsx public/clips --fps 30
+npx remotion render src/index.ts Main out/edit_silent.mp4 --crf=17 --concurrency=3
+python <ucak-skill>/scripts/mix_voice_forward.py mix.json
+```
+
+### 2B. Bağımsız MP4 Modu (Sadece bitmiş `.mp4` varsa)
+```bash
+python scripts/apply_hook_mp4.py \
+  --input final.mp4 \
+  --hook-start 73.98 \
+  --hook-end 77.38 \
+  --bridge-sec 0.40 \
+  --headline "ÖN İZLEME // PEKİ BURAYA NASIL GELDİK?" \
+  --out final_hooked.mp4
+```
+
+### 3. Otomatik Hook & QA Doğrulaması (`verify_hook.py`)
+```bash
+python scripts/verify_hook.py final_hooked.mp4 --hook-end 3.40 --shift-sec 3.85 --project build_project --sheet out/hook_sheet.png
+```
+
+---
+
+## Rasyonalizasyon (Bahane) ve Kırmızı Bayraklar Tablosu
+
+| Agent Bahanesi | Gerçek |
+|---|---|
+| *"Render 8 dakika sürüyor, `final.mp4`'ü `-c copy` ile kesip geçeyim."* | `-c copy` keyframe dışında donma ve ses-görüntü kayması üretir. Ayrıca kaynak proje varken `final.mp4` yaması zaman damgasını ve adım çubuğunu (`06 // ...`) bozar. |
+| *"Whisper `73.70` demiş, `73.65` keseyim nefes payı olsun."* | Whisper başlangıcı gerçek akustik sınırdan kayabilir; `73.65`'te önceki kelimenin (`uçarken`) son hecesi hâlâ `-23 dB` seviyesindedir. Mutlaka `analyze_hook.py` sessizlik kapısını kullan. |
+| *"Ama / Ve ile başlıyor ama sesi heyecanlı, idare eder."* | Bağlaçla açılan ilk saniye Instagram kaydırmasını durdurmaz; izleyiciye bağlam kopuk gelir. Bağımlı bağlaçları ele. |
+| *"Hook ile 00:00 arasına siyah fade koyayım temiz dursun."* | Siyah ekran `blackdetect` kapısından kalır ve açık zeminli/hızlı Reels ritmini öldürür. Tema uyumlu flash/wipe geri sarma köprüsü kullan. |
+| *"İlk 5 saniyeyi kullanıcı kendisi dinleyip kontrol etsin."* | Agent otomatik akustik + LUFS + `blackdetect` + altyazı senkron doğrulamasını (`verify_hook.py`) kendisi çalıştırmak zorundadır. |
+
+**Kırmızı Bayraklar — DUR ve Düzelt:**
+- Whisper JSON zamanını ses zarfına bakmadan doğrudan FFmpeg'e vermek
+- Hook içinde `TEARDOWN`, `REMOTION`, `SKILL`, `AI` gibi iç terim göstermek
+- Hook + Köprü eklendikten sonra `subtitles.ts` ve `mix.json` zamanlarını kaydırmayı unutmak
+- `00:00` geçişinde `blackdetect` tetikleyen siyah fade bırakmak
