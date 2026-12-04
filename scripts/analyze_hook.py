@@ -222,3 +222,338 @@ def extract_context_subject(
     return True, subject, suggested
 
 
+def score_candidate_smart(
+    text: str,
+    word_count: int,
+    dur: float,
+    rms_db: float,
+    peak_db: float,
+    gap_in: float,
+    gap_out: float,
+    start_s: float,
+    total_dur: float,
+    baseline_rms_mean: float,
+    baseline_rms_std: float,
+    baseline_wps: float,
+    visual_motion_z: float,
+    min_dur: float,
+    max_dur: float,
+) -> Tuple[float, Dict[str, float], List[str]]:
+    """Score candidate across speaker prosody, curiosity gap, density, completeness, and visual energy."""
+    reasons: List[str] = []
+    tokens = [_clean_token(t) for t in text.split() if _clean_token(t)]
+    if not tokens:
+        return -999.0, {}, ["empty"]
+
+    first = tokens[0]
+    if first in DEPENDENT_OPENERS:
+        return -60.0, {}, [f"rejected: conjunction_opener('{first}')"]
+
+    lower_txt = text.lower()
+    if any(fp in lower_txt for fp in FILLER_PHRASES):
+        return -55.0, {}, ["rejected: intro_or_outro_filler"]
+
+    if not (min_dur <= dur <= max_dur):
+        return -40.0, {}, [f"out_of_range({dur:.2f}s)"]
+
+    # 1. Duration fitness (sweet spot 2.4s .. 3.45s)
+    dur_score = max(6.0, 24.0 - abs(dur - 2.95) * 9.5)
+
+    # 2. Speaker-normalized prosody (relative loudness + dynamic punch + dramatic pause + pace shift)
+    z_rms = (rms_db - baseline_rms_mean) / max(1.2, baseline_rms_std)
+    crest_db = max(0.0, peak_db - rms_db)
+    wps = word_count / max(0.3, dur)
+    pace_delta = abs(wps - baseline_wps)
+    prosody_score = 0.0
+    prosody_score += max(-6.0, min(14.0, 5.0 + z_rms * 6.5))
+    prosody_score += min(6.0, max(0.0, (crest_db - 10.0) * 0.7))
+    prosody_score += min(6.0, pace_delta * 4.5)
+    if gap_in >= 0.20:
+        prosody_score += 5.0
+        reasons.append(f"dramatic_pause_in={gap_in:.2f}s")
+
+    # 3. Curiosity-gap, quantitative shock & universal impact density
+    curiosity_score = 0.0
+    if text.strip().endswith("?"):
+        curiosity_score += 18.0
+        reasons.append("question_hook")
+    if any(t in CURIOSITY_QUESTION_WORDS for t in tokens):
+        curiosity_score += 8.0
+    # Mid-sentence contrast (excluding index 0 which was already checked)
+    if any(t in CONTRAST_MARKERS for t in tokens[1:]):
+        curiosity_score += 10.0
+        reasons.append("mid_sentence_contrast")
+    # Numbers / percentages / quantities
+    nums = re.findall(r"\d+(?:[.,]\d+)?%?", text)
+    if nums:
+        curiosity_score += min(16.0, len(nums) * 8.0)
+        reasons.append(f"quantitative({','.join(nums[:2])})")
+
+    matched_roots = set()
+    for root in HIGH_IMPACT_ROOTS:
+        if root in lower_txt:
+            matched_roots.add(root.strip())
+    action_density_score = min(45.0, len(matched_roots) * 11.5)
+    if matched_roots:
+        reasons.append(f"impact_roots({','.join(sorted(matched_roots)[:5])})")
+
+    # 4. Completeness & acoustic boundary cleanliness
+    completeness_score = 0.0
+    if text.strip().endswith((".", "!", "?")):
+        completeness_score += 10.0
+    else:
+        completeness_score -= 16.0
+        reasons.append("incomplete_ending")
+    if gap_in >= 0.08:
+        completeness_score += 7.0
+    if gap_out >= 0.08:
+        completeness_score += 7.0
+
+    if first in PRONOUN_OR_OBJECT_OPENERS:
+        completeness_score -= 9.0
+        reasons.append(f"needs_subject_anchor('{first}')")
+
+    # 5. Narrative position (penalize very start <8s; reward climax/reveal zone 35%-98%)
+    position_score = 0.0
+    if total_dur > 20.0:
+        pos_ratio = start_s / total_dur
+        if start_s < 8.0:
+            position_score -= 28.0
+            reasons.append("too_early_intro")
+        elif 0.35 <= pos_ratio <= 0.96:
+            position_score += 10.0
+            reasons.append("climax_zone")
+        elif pos_ratio > 0.96:
+            position_score += 6.0
+
+    # 6. Visual motion score (if video analyzed)
+    visual_score = round(max(-4.0, min(14.0, visual_motion_z * 6.0)), 2) if visual_motion_z != 0.0 else 0.0
+    if visual_score >= 4.0:
+        reasons.append(f"high_visual_motion(+{visual_score:.1f})")
+
+    total = round(
+        dur_score + prosody_score + curiosity_score + action_density_score + completeness_score + position_score + visual_score,
+        2,
+    )
+    breakdown = {
+        "duration": round(dur_score, 2),
+        "prosody": round(prosody_score, 2),
+        "curiosity": round(curiosity_score, 2),
+        "action_density": round(action_density_score, 2),
+        "completeness": round(completeness_score, 2),
+        "position": round(position_score, 2),
+        "visual": round(visual_score, 2),
+    }
+    return total, breakdown, reasons
+
+
+def rank_hook_candidates(
+    utterances: List[Dict[str, float]],
+    words: List[Dict[str, Any]],
+    total_dur: float,
+    samples: Optional[Any] = None,
+    visual_timeline: Optional[List[Tuple[float, float]]] = None,
+    min_dur: float = 1.9,
+    max_dur: float = 3.7,
+    fps: int = 30,
+    allow_merge: bool = True,
+) -> List[Dict[str, Any]]:
+    """Build single and adjacent-pair candidates and rank them using multi-signal retention intelligence."""
+    raw_spans: List[Dict[str, Any]] = [dict(u) for u in utterances]
+
+    if allow_merge:
+        for i in range(len(utterances) - 1):
+            u1, u2 = utterances[i], utterances[i + 1]
+            merged_dur = round(u2["end"] - u1["start"], 3)
+            if min_dur <= merged_dur <= max_dur and (u2["start"] - u1["end"]) <= 0.35:
+                # Only merge if u1 starts cleanly after a sentence boundary or first word is capitalized
+                prior_w = [w for w in words if w["end"] <= u1["start"] + 0.02]
+                u1_words = _words_in_span(words, u1["start"], u1["end"])
+                starts_clean = (not prior_w) or prior_w[-1]["word"].strip().endswith((".", "!", "?"))
+                if not starts_clean:
+                    continue
+                if u1_words and len(u1_words) <= 2 and u1_words[-1]["word"].strip().endswith("."):
+                    continue
+                raw_spans.append({
+                    "start": u1["start"],
+                    "end": u2["end"],
+                    "dur": merged_dur,
+                    "rms_db": round((u1["rms_db"] + u2["rms_db"]) * 0.5, 2),
+                    "peak_db": max(u1["peak_db"], u2["peak_db"]),
+                    "gap_in": u1["gap_in"],
+                    "gap_out": u2["gap_out"],
+                })
+
+    # Compute speaker baseline prosody stats across all speech utterances
+    rms_vals = [u["rms_db"] for u in utterances] or [-20.0]
+    baseline_rms_mean = statistics.mean(rms_vals)
+    baseline_rms_std = statistics.pstdev(rms_vals) if len(rms_vals) > 1 else 2.0
+    wps_vals = [
+        len(_words_in_span(words, u["start"], u["end"])) / max(0.3, u["dur"])
+        for u in utterances
+    ] or [2.2]
+    baseline_wps = statistics.mean(wps_vals)
+
+    # Compute visual motion baseline if video timeline provided
+    vis_mean = 0.0
+    vis_std = 1.0
+    if visual_timeline:
+        m_vals = [v for _, v in visual_timeline]
+        vis_mean = statistics.mean(m_vals)
+        vis_std = max(0.005, statistics.pstdev(m_vals) if len(m_vals) > 1 else 0.02)
+
+    ranked: List[Dict[str, Any]] = []
+    seen_ranges = set()
+    for sp in raw_spans:
+        key = (sp["start"], sp["end"])
+        if key in seen_ranges:
+            continue
+        seen_ranges.add(key)
+        seg_words = _words_in_span(words, sp["start"], sp["end"])
+        if not seg_words:
+            continue
+        text = _clean_text_join(seg_words)
+
+        vis_z = 0.0
+        if visual_timeline:
+            span_m = [v for t, v in visual_timeline if sp["start"] <= t <= sp["end"]]
+            if span_m:
+                vis_z = (statistics.mean(span_m) - vis_mean) / vis_std
+
+        score, breakdown, reasons = score_candidate_smart(
+            text=text,
+            word_count=len(seg_words),
+            dur=sp["dur"],
+            rms_db=sp["rms_db"],
+            peak_db=sp["peak_db"],
+            gap_in=sp["gap_in"],
+            gap_out=sp["gap_out"],
+            start_s=sp["start"],
+            total_dur=total_dur,
+            baseline_rms_mean=baseline_rms_mean,
+            baseline_rms_std=baseline_rms_std,
+            baseline_wps=baseline_wps,
+            visual_motion_z=vis_z,
+            min_dur=min_dur,
+            max_dur=max_dur,
+        )
+        if score <= -20.0:
+            continue
+
+        needs_anchor, subject_ctx, suggested_headline = extract_context_subject(words, seg_words, sp["start"])
+        if samples is not None:
+            tight_a, tight_b = tight_trim_in_silence(samples, sp["start"], sp["end"], fps=fps)
+        else:
+            tight_a, tight_b = sp["start"], sp["end"]
+
+        ranked.append({
+            "start": sp["start"],
+            "end": sp["end"],
+            "dur": sp["dur"],
+            "tight_start": tight_a,
+            "tight_end": tight_b,
+            "tight_dur": round(tight_b - tight_a, 3),
+            "text": text,
+            "score": score,
+            "breakdown": breakdown,
+            "rms_db": sp["rms_db"],
+            "gap_in": sp["gap_in"],
+            "gap_out": sp["gap_out"],
+            "needs_subject_headline": needs_anchor,
+            "context_subject": subject_ctx,
+            "suggested_headline": suggested_headline,
+            "reasons": reasons,
+        })
+
+    ranked.sort(key=lambda x: x["score"], reverse=True)
+    return ranked
+
+
+def main() -> None:
+    if len(sys.argv) >= 5 and sys.argv[1] == "--_transcribe-only":
+        auto_transcribe_if_missing(Path(sys.argv[2]), Path(sys.argv[3]), language=sys.argv[4])
+        return
+
+    ap = argparse.ArgumentParser(description="Intelligent acoustic + semantic + visual hook analyzer")
+    ap.add_argument("--audio", required=True, help="Audio or video file path (e.g. ses.mp3 or final.mp4)")
+    ap.add_argument("--transcript", default=None, help="Whisper JSON transcript (auto-transcribes if omitted)")
+    ap.add_argument("--video", default=None, help="Optional video MP4 for visual motion energy scoring")
+    ap.add_argument("--fixes", default=None, help="Optional ASR fixes.json to clean word text")
+    ap.add_argument("--language", default="tr", help="Whisper language when auto-transcribing (default: tr)")
+    ap.add_argument("--min-dur", type=float, default=2.0, help="Minimum hook duration in seconds")
+    ap.add_argument("--max-dur", type=float, default=3.65, help="Maximum hook duration in seconds")
+    ap.add_argument("--silence-db", type=float, default=-45.0, help="Silence threshold in dBFS")
+    ap.add_argument("--fps", type=int, default=30, help="Frame rate for tight frame-snapped cut bounds")
+    ap.add_argument("--top", type=int, default=8, help="Number of top candidates to display")
+    ap.add_argument("--out", default=None, help="Optional JSON output path")
+    args = ap.parse_args()
+
+    audio_path = Path(args.audio)
+    if not audio_path.exists():
+        print(f"ERROR: Audio file not found: {audio_path}", file=sys.stderr)
+        sys.exit(1)
+
+    if args.transcript:
+        transcript_path = Path(args.transcript)
+        if not transcript_path.exists():
+            print(f"ERROR: Transcript JSON not found: {transcript_path}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        transcript_path = audio_path.with_name(audio_path.stem + "_hook_transcript.json")
+        print(f"No --transcript supplied; running local Whisper -> {transcript_path}")
+        auto_transcribe_if_missing(audio_path, transcript_path, language=args.language)
+
+    samples = load_pcm_mono(audio_path)
+    total_dur = len(samples) / 16000.0
+    utterances = segment_by_silence(samples, silence_db=args.silence_db, min_silence_ms=60.0)
+    words = load_words(transcript_path)
+    if args.fixes:
+        from apply_hook_remotion import apply_word_fixes  # noqa: E402
+        fixes_map = json.loads(Path(args.fixes).read_text(encoding="utf-8"))
+        fixed = apply_word_fixes([{"w": w["word"], "s": w["start"], "e": w["end"]} for w in words], fixes_map)
+        words = [{"word": w["w"], "start": w["s"], "end": w["e"]} for w in fixed]
+
+    video_for_motion: Optional[Path] = None
+    if args.video:
+        video_for_motion = Path(args.video)
+    else:
+        info = probe_media(audio_path)
+        if info["has_video"]:
+            video_for_motion = audio_path
+
+    visual_timeline = compute_visual_motion_timeline(video_for_motion) if video_for_motion and video_for_motion.exists() else None
+
+    candidates = rank_hook_candidates(
+        utterances=utterances,
+        words=words,
+        total_dur=total_dur,
+        samples=samples,
+        visual_timeline=visual_timeline,
+        min_dur=args.min_dur,
+        max_dur=args.max_dur,
+        fps=args.fps,
+    )
+
+    print(f"Analyzed {total_dur:.2f}s ({len(utterances)} acoustic segments) -> {len(candidates)} smart hook candidates\n")
+    for idx, c in enumerate(candidates[: args.top], start=1):
+        subj = f" | anchor={c['context_subject']}" if c.get("context_subject") else ""
+        print(
+            f"#{idx} [score={c['score']:5.1f}] tight=[{c['tight_start']:6.2f} -> {c['tight_end']:6.2f}] "
+            f"({c['tight_dur']:.2f}s){subj} | {c['text']}"
+        )
+        print(f"    breakdown={c['breakdown']} | reasons={', '.join(c['reasons'])}")
+        if c.get("needs_subject_headline"):
+            print(f"    suggested_headline: {c['suggested_headline']}")
+
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps({"audio": str(audio_path), "total_dur": round(total_dur, 3), "candidates": candidates}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        print(f"\nSaved -> {out_path}")
+
+
+if __name__ == "__main__":
+    main()
