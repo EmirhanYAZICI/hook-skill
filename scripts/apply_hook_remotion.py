@@ -175,3 +175,57 @@ def shift_subtitles_blocks(
     return hook_blocks + shifted_orig
 
 
+def build_hooked_voiceover(
+    orig_vo: Path,
+    out_vo: Path,
+    hook_start: float,
+    hook_end: float,
+    hook_dur_aligned: float,
+    bridge_sec_aligned: float,
+) -> Path:
+    """Slice hook voiceover, insert exact silent bridge, and concat with original voiceover."""
+    out_vo.parent.mkdir(parents=True, exist_ok=True)
+    fade_out_st = max(0.0, hook_dur_aligned - 0.015)
+    fc = (
+        f"[0:a]aresample={SR_MASTER},aformat=channel_layouts=mono,"
+        f"atrim=start={hook_start}:end={hook_end},asetpts=PTS-STARTPTS,"
+        f"apad=whole_dur={hook_dur_aligned},atrim=0:{hook_dur_aligned},"
+        f"afade=t=in:st=0:d=0.015,afade=t=out:st={fade_out_st:.4f}:d=0.015[hv];"
+        f"anullsrc=r={SR_MASTER}:cl=mono:d={bridge_sec_aligned:.4f}[br];"
+        f"[0:a]aresample={SR_MASTER},aformat=channel_layouts=mono,"
+        f"afade=t=in:st=0:d=0.010[mv];"
+        f"[hv][br][mv]concat=n=3:v=0:a=1[out]"
+    )
+    run_cmd(["ffmpeg", "-v", "error", "-y", "-i", str(orig_vo), "-filter_complex", fc, "-map", "[out]", "-c:a", "pcm_f32le", str(out_vo)])
+    return out_vo
+
+
+def ensure_music_length(music_path: Path, min_dur: float) -> None:
+    """Loop-extend music_bed.wav cleanly if shorter than min_dur."""
+    if not music_path.exists():
+        return
+    info = probe_media(music_path)
+    if info["duration"] >= min_dur:
+        return
+    tmp = music_path.with_name(music_path.stem + "_ext.wav")
+    fade_st = max(0.0, min_dur - 0.8)
+    run_cmd([
+        "ffmpeg",
+        "-v",
+        "error",
+        "-y",
+        "-stream_loop",
+        "-1",
+        "-i",
+        str(music_path),
+        "-t",
+        f"{min_dur:.3f}",
+        "-af",
+        f"afade=t=out:st={fade_st:.3f}:d=0.75,aresample={SR_MASTER}",
+        "-c:a",
+        "pcm_f32le",
+        str(tmp),
+    ])
+    tmp.replace(music_path)
+
+
