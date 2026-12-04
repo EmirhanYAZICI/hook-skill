@@ -229,3 +229,174 @@ def ensure_music_length(music_path: Path, min_dur: float) -> None:
     tmp.replace(music_path)
 
 
+def update_mix_config(
+    mix_path: Path,
+    hook_dur_aligned: float,
+    shift_sec: float,
+    new_voiceover_rel: str,
+) -> Dict[str, Any]:
+    """Shift mix.json cues, update total duration, add hook + rewind SFX cues."""
+    cfg = json.loads(mix_path.read_text(encoding="utf-8"))
+    orig_dur = float(cfg["duration"])
+    new_dur = round(orig_dur + shift_sec, 3)
+
+    orig_cues = cfg.get("cues", [])
+    shifted_cues = [
+        [round(float(t) + shift_sec, 3), name, gain]
+        for t, name, gain in orig_cues
+    ]
+
+    hook_cues = [
+        [0.0, "whoosh", 0.62],
+        [0.08, "intro_hit", 0.78],
+        [round(hook_dur_aligned, 3), "rewind_snap", 0.80],
+    ]
+    cfg["cues"] = hook_cues + shifted_cues
+    cfg["voiceover"] = new_voiceover_rel
+    cfg["duration"] = new_dur
+    if isinstance(cfg.get("music"), dict):
+        orig_cut = float(cfg["music"].get("cut_at", orig_dur - 0.8))
+        cfg["music"]["cut_at"] = round(orig_cut + shift_sec, 3)
+
+    mix_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return cfg
+
+
+def update_theme_total_dur(theme_path: Path, new_total_dur: float, fps: int = 30) -> None:
+    """Update TOTAL_DUR constant in src/theme.ts cleanly."""
+    src = theme_path.read_text(encoding="utf-8")
+    expected_frames = round(new_total_dur * fps)
+    updated, count = re.subn(
+        r"(export\s+const\s+TOTAL_DUR\s*=\s*)[0-9.]+([^;\n]*);",
+        rf"\g<1>{new_total_dur:.2f}; // shifted for cold-open hook ({expected_frames} frames @ {fps}fps)",
+        src,
+        count=1,
+    )
+    if count != 1:
+        raise ValueError(f"Could not update TOTAL_DUR in {theme_path}")
+    theme_path.write_text(updated, encoding="utf-8")
+
+
+def shift_scenes_tsx(scenes_path: Path, shift_sec: float) -> int:
+    """Shift only <SceneBlock fromSec toSec> attributes and TOTAL_FRAMES - f(X) offsets in Scenes.tsx."""
+    src = scenes_path.read_text(encoding="utf-8")
+    shifted_blocks = 0
+
+    def _shift_tag(match: re.Match) -> str:
+        nonlocal shifted_blocks
+        tag = match.group(0)
+        tag = re.sub(
+            r"(fromSec\s*=\s*\{)([0-9.]+)(\})",
+            lambda m: f"{m.group(1)}{round(float(m.group(2)) + shift_sec, 3)}{m.group(3)}",
+            tag,
+        )
+        tag = re.sub(
+            r"(toSec\s*=\s*\{)([0-9.]+)(\})",
+            lambda m: f"{m.group(1)}{round(float(m.group(2)) + shift_sec, 3)}{m.group(3)}",
+            tag,
+        )
+        shifted_blocks += 1
+        return tag
+
+    out = re.sub(r"<SceneBlock\b[^>]*?>", _shift_tag, src, flags=re.S)
+    # Also update any explicit TOTAL_FRAMES - f(sceneStart) expressions so final sub-block keeps exact duration
+    out = re.sub(
+        r"(TOTAL_FRAMES\s*-\s*f\()([0-9.]+)(\))",
+        lambda m: f"{m.group(1)}{round(float(m.group(2)) + shift_sec, 3)}{m.group(3)}",
+        out,
+    )
+    scenes_path.write_text(out, encoding="utf-8")
+    return shifted_blocks
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Apply cold-open hook sync to a Remotion video project")
+    ap.add_argument("--project", required=True, help="Remotion build_project directory")
+    ap.add_argument("--transcript", required=True, help="Whisper transcript.json")
+    ap.add_argument("--fixes", default=None, help="Optional ASR fixes.json")
+    ap.add_argument("--hook-start", type=float, required=True, help="Acoustic hook start time (s)")
+    ap.add_argument("--hook-end", type=float, required=True, help="Acoustic hook end time (s)")
+    ap.add_argument("--bridge-sec", type=float, default=0.40, help="Rewind bridge duration (s)")
+    ap.add_argument("--fps", type=int, default=30, help="Composition FPS (default: 30)")
+    ap.add_argument("--shift-scenes", action="store_true", help="Shift SceneBlock fromSec/toSec in src/scenes/Scenes.tsx")
+    args = ap.parse_args()
+
+    proj = Path(args.project)
+    mix_path = proj / "mix.json"
+    subs_path = proj / "src" / "data" / "subtitles.ts"
+    theme_path = proj / "src" / "theme.ts"
+    scenes_path = proj / "src" / "scenes" / "Scenes.tsx"
+    transcript_path = Path(args.transcript)
+
+    if args.hook_end <= args.hook_start:
+        print("ERROR: hook-end must be > hook-start", file=sys.stderr)
+        sys.exit(2)
+
+    hook_f, bridge_f, shift_f, hook_dur_a, bridge_a, shift_sec = frame_align(
+        args.hook_end - args.hook_start,
+        args.bridge_sec,
+        fps=args.fps,
+    )
+
+    mix_cfg = json.loads(mix_path.read_text(encoding="utf-8"))
+    orig_vo_rel = mix_cfg["voiceover"]
+    orig_vo = proj / orig_vo_rel
+    if orig_vo.name == "voice_hooked.wav" and (proj / "public" / "voice.mp3").exists():
+        orig_vo = proj / "public" / "voice.mp3"
+
+    hooked_vo = proj / "public" / "voice_hooked.wav"
+    build_hooked_voiceover(orig_vo, hooked_vo, args.hook_start, args.hook_end, hook_dur_a, bridge_a)
+
+    # Generate rewind_snap.wav in sfx_dir
+    sfx_dir = proj / mix_cfg.get("sfx_dir", "sfx/n")
+    synthesize_rewind_sfx(sfx_dir / "rewind_snap.wav", dur=max(0.35, bridge_a))
+
+    # Update subtitles.ts
+    transcript_data = json.loads(transcript_path.read_text(encoding="utf-8"))
+    fixes_data = json.loads(Path(args.fixes).read_text(encoding="utf-8")) if args.fixes else {}
+    orig_blocks = parse_subtitles_ts(subs_path)
+    new_blocks = shift_subtitles_blocks(
+        orig_blocks=orig_blocks,
+        transcript_words=transcript_data["word_timestamps"],
+        hook_start=args.hook_start,
+        hook_end=args.hook_end,
+        hook_dur_aligned=hook_dur_a,
+        shift_sec=shift_sec,
+        fixes=fixes_data,
+    )
+    write_subtitles_ts(subs_path, new_blocks)
+
+    # Update mix.json & extend music_bed if needed
+    updated_mix = update_mix_config(mix_path, hook_dur_a, shift_sec, "public/voice_hooked.wav")
+    if isinstance(updated_mix.get("music"), dict) and updated_mix["music"].get("file"):
+        ensure_music_length(proj / updated_mix["music"]["file"], updated_mix["duration"] + 2.0)
+
+    # Update TOTAL_DUR in theme.ts
+    update_theme_total_dur(theme_path, updated_mix["duration"], fps=args.fps)
+
+    shifted_count = 0
+    if args.shift_scenes and scenes_path.exists():
+        shifted_count = shift_scenes_tsx(scenes_path, shift_sec)
+
+    print(
+        json.dumps(
+            {
+                "hook_dur_sec": hook_dur_a,
+                "hook_frames": hook_f,
+                "bridge_sec": bridge_a,
+                "bridge_frames": bridge_f,
+                "shift_sec": shift_sec,
+                "shift_frames": shift_f,
+                "new_total_dur": updated_mix["duration"],
+                "subtitle_blocks": len(new_blocks),
+                "scenes_shifted": shifted_count,
+                "voice_hooked": str(hooked_vo),
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()
