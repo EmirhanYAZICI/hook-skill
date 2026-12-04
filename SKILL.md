@@ -1,9 +1,9 @@
 ---
-name: hook-skil
+name: hook-skill
 description: Use when adding a 2-3 second viral cold-open hook to an Instagram Reels, YouTube Shorts, or vertical video by pulling the most exciting logical narration moment to frame 00:00 and transitioning smoothly back to the full story from the beginning.
 ---
 
-# hook-skil — Instagram Reels / Shorts Cold-Open Hook Sistemi
+# hook-skill — Instagram Reels / Shorts Cold-Open Hook Sistemi
 
 Var olan veya yeni üretilen dikey videoların (`1080x1920`) en heyecan verici, kendi başına mantıklı **2–3.5 saniyelik** zirve anını **gerçek akustik sessizlik sınırlarından** çekip videonun ilk saniyesine (`00:00`) yerleştirir; hemen ardından **0.35–0.45 sn'lik geri sarma / ön izleme köprüsü** ile videoyu sıfırdan başlatarak izleyici tutma oranını (retention) yükseltir.
 
@@ -68,10 +68,10 @@ python <ucak-skill>/scripts/mix_voice_forward.py mix.json
 ```bash
 python scripts/apply_hook_mp4.py \
   --input final.mp4 \
-  --hook-start 73.98 \
-  --hook-end 77.38 \
+  --hook-start 20.90 \
+  --hook-end 23.30 \
   --bridge-sec 0.40 \
-  --headline "ÖN İZLEME // PEKİ BURAYA NASIL GELDİK?" \
+  --badge "ÖN İZLEME" \
   --out final_hooked.mp4
 ```
 
